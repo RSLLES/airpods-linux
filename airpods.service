@@ -1,0 +1,11 @@
+[Unit]
+Description=AirPods noise control and iPhone switching
+
+[Service]
+ExecStart=%h/.cargo/bin/airpods
+Restart=on-failure
+# Gives bluetoothd time to re-register the AirPods; fast failures would exhaust the start limit.
+RestartSec=5
+
+[Install]
+WantedBy=default.target
