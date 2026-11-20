@@ -49,6 +49,7 @@ Each device tells the others its audio category: 100 idle, 301 media playing, 50
   - It also takes when the AirPods connect while the laptop is already playing.
 - **Give up:** when the iPhone asks for them, the laptop releases them and pauses its players, unless it's in a call.
 - **No take-back:** pausing never gives them back; nothing switches back on its own.
+- **Ear detection:** taking a bud out pauses the laptop's players while the AirPods play its media, and putting it back resumes them. There's no resume if both buds came out, the iPhone took the AirPods, or the laptop played something meanwhile.
 - **Signals:**
   - "Playing" means an MPRIS player reports `Playing`.
   - "In a call" means any app records from a microphone. Browsers don't tag call audio, so any mic recording counts.
@@ -72,4 +73,3 @@ Each device tells the others its audio category: 100 idle, 301 media playing, 50
 - **Hi-res AAP mic:** LibrePods PR #655.
 - **Connect-on-play:** connect the AirPods when the laptop starts playing. It needs a way to tell whether they are in your ears first.
 - **Keep laptop sounds off the AirPods** while the iPhone holds them: switch the card profile off, or use a silent stand-in output.
-- **Ear-detection pause.**

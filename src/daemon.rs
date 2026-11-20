@@ -99,6 +99,8 @@ struct Session {
     /// Callers waiting for the AirPods to report the mode each asked for.
     noise_waiters: Vec<(NoiseMode, oneshot::Sender<Result<(), String>>)>,
     switching: policy::State,
+    /// What the last `PausePlayers` paused.
+    paused_players: Vec<desktop::PlayerProxy<'static>>,
 }
 
 /// Runs until BlueZ, PipeWire or a bus goes away.
@@ -291,6 +293,7 @@ impl Session {
             noise_mode: None,
             noise_waiters: Vec::new(),
             switching: policy::State::new(local_address, local),
+            paused_players: Vec::new(),
         }
     }
 }
@@ -347,7 +350,7 @@ async fn on_command(session: Option<&mut Session>, command: Command) -> io::Resu
 }
 
 async fn execute(
-    session: &Session,
+    session: &mut Session,
     local_address: Address,
     bus: &Connection,
     actions: Vec<Action>,
@@ -362,9 +365,15 @@ async fn execute(
             }
             Action::Announce { to } => aap::announcement(local_address, to).to_vec(),
             Action::PausePlayers => {
-                if let Err(error) = desktop::pause_players(bus).await {
-                    warn!("could not pause players: {error}");
-                }
+                session.paused_players =
+                    desktop::pause_players(bus).await.unwrap_or_else(|error| {
+                        warn!("could not pause players: {error}");
+                        Vec::new()
+                    });
+                continue;
+            }
+            Action::ResumePlayers => {
+                desktop::resume_players(std::mem::take(&mut session.paused_players)).await;
                 continue;
             }
         };

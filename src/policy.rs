@@ -14,6 +14,7 @@ pub enum Action {
     Relay { to: Address, category: Category },
     Announce { to: Address },
     PausePlayers,
+    ResumePlayers,
 }
 
 /// Switching state of one AAP session.
@@ -30,6 +31,8 @@ pub struct State {
     local: Category,
     /// Take once the reports allow it: we were playing when the AirPods connected.
     reconnect_take: bool,
+    /// We paused because a bud left an ear: resume when a bud is back.
+    ear_paused: bool,
 }
 
 impl State {
@@ -44,6 +47,7 @@ impl State {
             remote_category: HashMap::new(),
             local,
             reconnect_take: local >= NOW_PLAYING,
+            ear_paused: false,
         }
     }
 
@@ -55,6 +59,7 @@ impl State {
                 if self.owner && !owner {
                     info!("lost the AirPods");
                     actions.push(Action::PausePlayers);
+                    self.ear_paused = false;
                 }
                 self.owner = owner;
             }
@@ -77,7 +82,22 @@ impl State {
                 actions.extend(self.reconnect_edge());
             }
             Message::BudsInEar(count) => {
-                self.buds_in_ear = Some(count);
+                let previous = self.buds_in_ear.replace(count);
+                let removed = previous.is_some_and(|previous| count < previous);
+                let returned = previous.is_some_and(|previous| count > previous);
+                if removed && self.source == Some((self.local_address, SourceType::Media)) {
+                    info!("a bud left an ear");
+                    actions.push(Action::PausePlayers);
+                    self.ear_paused = true;
+                }
+                if count == 0 {
+                    self.ear_paused = false;
+                }
+                if returned && self.ear_paused {
+                    info!("a bud is back in an ear");
+                    actions.push(Action::ResumePlayers);
+                    self.ear_paused = false;
+                }
                 actions.extend(self.reconnect_edge());
             }
             Message::AudioSource { host, kind } => {
@@ -96,6 +116,7 @@ impl State {
                 } else {
                     info!("releasing the AirPods to {host}");
                     actions.extend([Action::Release, Action::PausePlayers]);
+                    self.ear_paused = false;
                 }
             }
             Message::HandshakeReply | Message::Battery(_) | Message::NoiseMode(_) => {}
@@ -120,6 +141,8 @@ impl State {
             .collect();
         if local < NOW_PLAYING {
             self.reconnect_take = false;
+        } else {
+            self.ear_paused = false;
         }
         // A blocked take is not retried later: only a fresh rise to playing or a call takes.
         if local > previous && local >= NOW_PLAYING {
@@ -422,6 +445,53 @@ mod tests {
             state.on_message(&Message::Ownership(false)),
             [Action::PausePlayers]
         );
+    }
+
+    /// A session where the AirPods play the laptop's media.
+    fn local_media_session() -> State {
+        let mut state = session(SourceType::None);
+        state.on_message(&Message::AudioSource {
+            host: LOCAL,
+            kind: SourceType::Media,
+        });
+        state
+    }
+
+    #[test]
+    fn pauses_when_a_bud_leaves_an_ear_and_resumes_when_it_is_back() {
+        let mut state = local_media_session();
+        assert_eq!(
+            state.on_message(&Message::BudsInEar(1)),
+            [Action::PausePlayers]
+        );
+        assert_eq!(state.on_message(&Message::BudsInEar(1)), []);
+        assert_eq!(
+            state.on_message(&Message::BudsInEar(2)),
+            [Action::ResumePlayers]
+        );
+    }
+
+    #[test]
+    fn no_resume_once_both_buds_are_out() {
+        let mut state = local_media_session();
+        state.on_message(&Message::BudsInEar(1));
+        state.on_message(&Message::BudsInEar(0));
+        assert_eq!(state.on_message(&Message::BudsInEar(1)), []);
+        assert_eq!(state.on_message(&Message::BudsInEar(2)), []);
+    }
+
+    #[test]
+    fn no_resume_after_the_phone_takes_the_airpods() {
+        let mut state = local_media_session();
+        state.on_message(&Message::BudsInEar(1));
+        state.on_message(&Message::OwnershipRequest { host: PHONE });
+        assert_eq!(state.on_message(&Message::BudsInEar(2)), []);
+    }
+
+    #[test]
+    fn no_pause_when_a_bud_leaves_an_ear_during_phone_media() {
+        let mut state = session(SourceType::Media);
+        assert_eq!(state.on_message(&Message::BudsInEar(1)), []);
     }
 
     #[test]

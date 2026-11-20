@@ -22,8 +22,9 @@ const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
     interface = "org.mpris.MediaPlayer2.Player",
     default_path = "/org/mpris/MediaPlayer2"
 )]
-trait Player {
+pub trait Player {
     fn pause(&self) -> zbus::Result<()>;
+    fn play(&self) -> zbus::Result<()>;
     #[zbus(property)]
     fn playback_status(&self) -> zbus::Result<String>;
 }
@@ -89,15 +90,26 @@ pub async fn watch(
     }
 }
 
-/// Pauses every MPRIS player that is playing.
-pub async fn pause_players(bus: &Connection) -> anyhow::Result<()> {
-    for player in playing_players(bus).await? {
+/// Pauses every MPRIS player that is playing, and returns them.
+pub async fn pause_players(bus: &Connection) -> anyhow::Result<Vec<PlayerProxy<'static>>> {
+    let players = playing_players(bus).await?;
+    for player in &players {
         info!("pausing {}", player.inner().destination());
         if let Err(error) = player.pause().await {
             warn!("could not pause {}: {error}", player.inner().destination());
         }
     }
-    Ok(())
+    Ok(players)
+}
+
+/// Resumes `players`.
+pub async fn resume_players(players: Vec<PlayerProxy<'static>>) {
+    for player in players {
+        info!("resuming {}", player.inner().destination());
+        if let Err(error) = player.play().await {
+            warn!("could not resume {}: {error}", player.inner().destination());
+        }
+    }
 }
 
 async fn playing_players(bus: &Connection) -> anyhow::Result<Vec<PlayerProxy<'static>>> {
