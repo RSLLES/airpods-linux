@@ -1,5 +1,7 @@
 [Unit]
 Description=AirPods noise control and iPhone switching
+# Reports the desktop's players to the AirPods; without it, they send stem presses to the iPhone.
+Wants=mpris-proxy.service
 
 [Service]
 ExecStart=%h/.cargo/bin/airpods

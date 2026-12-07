@@ -26,6 +26,17 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn daemon_proxy() -> zbus::Result<daemon::Daemon1Proxy<'static>> {
-    daemon::Daemon1Proxy::new(&zbus::Connection::session().await?).await
+async fn daemon_proxy() -> anyhow::Result<daemon::Daemon1Proxy<'static>> {
+    let bus = zbus::Connection::session().await?;
+    let name = zbus::names::BusName::try_from(daemon::SERVICE)?;
+    if !zbus::fdo::DBusProxy::new(&bus)
+        .await?
+        .name_has_owner(name)
+        .await?
+    {
+        bail!(
+            "the airpods daemon isn't running: check its journal, e.g. journalctl --user -u airpods"
+        );
+    }
+    Ok(daemon::Daemon1Proxy::new(&bus).await?)
 }

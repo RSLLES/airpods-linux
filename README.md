@@ -2,10 +2,11 @@
 
 A small daemon and CLI that make AirPods Pro behave on Linux roughly as on a Mac: noise control from the command line, and iPhone ↔ laptop switching by Apple's rules. It speaks Apple's AAP protocol over L2CAP (PSM 0x1001).
 
-PipeWire and WirePlumber already handle the rest:
+PipeWire, WirePlumber and BlueZ already handle the rest:
 - music over A2DP AAC;
 - the mic over the headset profile, switched on while an app records;
-- battery in the KDE Bluetooth applet.
+- battery in the KDE Bluetooth applet;
+- stem presses (play/pause, next, previous), through BlueZ's `mpris-proxy`, which `airpods.service` starts. It reports the desktop's players to the AirPods; without it, they send presses to the iPhone whenever it's connected.
 
 Tested with AirPods Pro 3 (firmware 9B47), an Intel AX210, BlueZ 5.88, PipeWire 1.6.11, WirePlumber 0.5.19 and KDE Plasma 6.
 
@@ -22,7 +23,7 @@ Tested with AirPods Pro 3 (firmware 9B47), an Intel AX210, BlueZ 5.88, PipeWire 
    - Keep the buds in the case with the lid open.
    - Double-tap the front of the case (Pro 3), or hold the setup button (older models), until the light flashes white.
    - Pair and trust them from KDE's Bluetooth settings.
-4. **Install:**
+4. **Install** (needs `mpris-proxy`, in `bluez-utils` on Arch):
    ```
    cargo install --path .
    systemctl --user link "$PWD/airpods.service"
@@ -40,6 +41,7 @@ airpods noise anc|transparency|adaptive|off
 - The binary is `~/.cargo/bin/airpods`; add `~/.cargo/bin` to your `PATH`, or use the full path.
 - `noise` exits non-zero if the AirPods don't confirm. In testing they refused `off`; enabling "Off" among the AirPods' listening modes on the iPhone should allow it.
 - KDE shortcut: System Settings → Keyboard → Shortcuts → Add New → Command, e.g. `~/.cargo/bin/airpods noise anc`.
+- `status` ends with a warning when `mpris-proxy` isn't running.
 - Logs: `journalctl --user -u airpods`. To see every packet, add `Environment=RUST_LOG=airpods=debug` with `systemctl --user edit airpods`.
 
 ## How switching works
@@ -63,6 +65,7 @@ Each device tells the others its audio category: 100 idle, 301 media playing, 50
 - **"Playing" comes from MPRIS alone:**
   - Apps without MPRIS (some games, some Electron apps) never take the AirPods.
   - Spotify Connect and KDE Connect players can report playing while nothing plays here.
+- **Next and previous** (double and triple press) do nothing in a player that says it can't skip, such as Helium on a single YouTube video.
 - **Reconnecting:** after a trip to the case, the AirPods reconnect to the iPhone only; connect the laptop from KDE.
 - **Mic quality: mSBC 16 kHz.**
   - The AirPods offer LC3 24 kHz, but PipeWire refuses it while the Apple DeviceID is set, which this setup requires. Details in `research.md`.

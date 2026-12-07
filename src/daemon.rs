@@ -19,7 +19,7 @@ use crate::desktop;
 use crate::policy::{self, Action};
 
 const AAP_UUID: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
-const SERVICE: &str = "org.airpodslinux.Daemon";
+pub const SERVICE: &str = "org.airpodslinux.Daemon";
 const PATH: &str = "/org/airpodslinux/Daemon";
 
 #[proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
@@ -68,7 +68,14 @@ struct Service {
 impl Service {
     /// The text `airpods status` prints.
     fn status(&self) -> String {
-        self.status.borrow().clone()
+        let mut status = self.status.borrow().clone();
+        if !process_running("mpris-proxy") {
+            status.push_str(
+                "warning: mpris-proxy (from BlueZ) isn't running, \
+                 so stem presses go to the iPhone while it's connected\n",
+            );
+        }
+        status
     }
 
     /// Switches the noise control mode and waits for the AirPods to confirm it.
@@ -89,6 +96,17 @@ impl Service {
             ))),
         }
     }
+}
+
+/// Whether a process named `name` runs, as `pgrep -x` tells.
+fn process_running(name: &str) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        std::fs::read_to_string(process.path().join("comm"))
+            .is_ok_and(|comm| comm.trim_end() == name)
+    })
 }
 
 /// An open AAP session and what the AirPods reported in it.
@@ -152,9 +170,11 @@ pub async fn run() -> anyhow::Result<()> {
     let mut connected_changes = device.receive_connected_changed().await;
     let mut bluez_owner_changes = device.inner().receive_owner_changed().await?;
     let mut session: Option<Session> = None;
+    // Why there's no session although BlueZ reports the AirPods connected.
+    let mut session_error: Option<String> = None;
     let mut buffer = [0u8; 4096];
     loop {
-        status_sender.send_replace(render(address, session.as_ref()));
+        status_sender.send_replace(render(address, session.as_ref(), session_error.as_deref()));
         let result = tokio::select! {
             received = receive(session.as_ref(), &mut buffer) => match received {
                 Ok(0) => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
@@ -168,10 +188,14 @@ pub async fn run() -> anyhow::Result<()> {
                 let connected = change.context("BlueZ property stream ended")?.get().await?;
                 info!("AirPods {}", if connected { "connected" } else { "disconnected" });
                 session = None;
+                session_error = None;
                 if connected {
                     match open(address).await {
                         Ok(socket) => session = Some(Session::new(socket, local_address, local)),
-                        Err(error) => warn!("AAP session failed to open: {error}"),
+                        Err(error) => {
+                            warn!("AAP session failed to open: {error}");
+                            session_error = Some(error.to_string());
+                        }
                     }
                 }
                 Ok(())
@@ -198,6 +222,7 @@ pub async fn run() -> anyhow::Result<()> {
         if let Err(error) = result {
             warn!("AAP session ended: {error}");
             session = None;
+            session_error = Some(error.to_string());
         }
     }
 }
@@ -385,9 +410,14 @@ async fn execute(
     Ok(())
 }
 
-fn render(address: Address, session: Option<&Session>) -> String {
+fn render(address: Address, session: Option<&Session>, session_error: Option<&str>) -> String {
     let Some(session) = session else {
-        return format!("AirPods {address}: not connected\n");
+        return match session_error {
+            Some(error) => {
+                format!("AirPods {address}: connected, but the AAP session failed: {error}\n")
+            }
+            None => format!("AirPods {address}: not connected\n"),
+        };
     };
     let switching = &session.switching;
     let unknown = || "?".to_string();
@@ -473,6 +503,26 @@ mod tests {
     #[test]
     fn accepts_apple_device_id() {
         assert!(check_device_id(&adapter_with("bluetooth:v004Cp0000d0000")).is_ok());
+    }
+
+    #[test]
+    fn finds_processes_by_name() {
+        let this_test = std::fs::read_to_string("/proc/self/comm").unwrap();
+        assert!(process_running(this_test.trim_end()));
+        assert!(!process_running("no-such-process"));
+    }
+
+    #[test]
+    fn status_tells_a_failed_session_from_a_disconnection() {
+        let airpods = Address::new([0xF4, 0x33, 0xB7, 0x02, 0x77, 0x38]);
+        assert_eq!(
+            render(airpods, None, None),
+            "AirPods F4:33:B7:02:77:38: not connected\n"
+        );
+        assert_eq!(
+            render(airpods, None, Some("Connection refused")),
+            "AirPods F4:33:B7:02:77:38: connected, but the AAP session failed: Connection refused\n"
+        );
     }
 
     #[test]

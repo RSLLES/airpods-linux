@@ -143,3 +143,14 @@ isn't seen as a call (inferred from the code, not tested).
   - The AirPods hold the iPhone and the laptop together.
   - Moving audio between them works both ways: music on the iPhone, then YouTube on the laptop.
   - After a trip to the case, the AirPods reconnect to the iPhone only; the laptop needs a manual connect. Connect-on-play would close this gap.
+
+## Stem presses (2026-12-07)
+- **Transport:** the Pro 3 send presses over AVRCP, as separate Play, Pause, Next and Previous commands, never over AAP.
+  - AAP has a press notification (opcode 0x19), but the AirPods send it only for the presses a host claims with control 0x39, a bitmask: 01 single, 02 double, 04 triple, 08 long. Source: LibrePods `AACPManager.kt`.
+- **Laptop alone:** BlueZ turns presses into media keys, and KDE's `kded6` calls `Pause`/`Play` on the MPRIS player.
+- **iPhone connected:** presses went to the iPhone, even while the laptop owned the AirPods and was streaming.
+  - The iPhone resumed Spotify and took the AirPods; the daemon then paused the laptop, which looked like the press pausing the video.
+- **Fix:** BlueZ's `mpris-proxy` registers the desktop's MPRIS players with BlueZ as AVRCP players.
+  - Presses then went to the laptop while it held the AirPods, and to the iPhone while it did; three tries each.
+  - That the AirPods pick the host reporting a player is inferred from this before/after, not documented.
+- **Next/Previous:** nothing reached Helium on a single YouTube video, which reports `CanGoNext` and `CanGoPrevious` false.
