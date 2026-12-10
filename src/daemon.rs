@@ -1,4 +1,4 @@
-//! The daemon: follows the AirPods' BlueZ connection, runs the AAP session, serves the CLI.
+//! The daemon: follows the AirPods' BlueZ connection and runs the AAP session.
 
 use std::future::pending;
 use std::io;
@@ -9,18 +9,16 @@ use bluer::l2cap::{SeqPacket, SocketAddr};
 use bluer::{Address, AddressType};
 use futures_util::StreamExt;
 use log::{debug, info, warn};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use zbus::fdo::ManagedObjects;
-use zbus::{Connection, OwnedObjectPath, fdo, interface, proxy};
+use zbus::{Connection, OwnedObjectPath, fdo, proxy};
 
-use crate::aap::{self, Battery, Charge, Component, Message, NoiseMode};
+use crate::aap::{self, Message};
 use crate::desktop;
 use crate::policy::{self, Action};
 
 const AAP_UUID: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
-pub const SERVICE: &str = "org.airpodslinux.Daemon";
-const PATH: &str = "/org/airpodslinux/Daemon";
 
 #[proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
 trait Device1 {
@@ -42,62 +40,6 @@ trait Adapter1 {
     fn address(&self) -> zbus::Result<String>;
 }
 
-#[proxy(
-    interface = "org.airpodslinux.Daemon1",
-    default_service = "org.airpodslinux.Daemon",
-    default_path = "/org/airpodslinux/Daemon"
-)]
-pub trait Daemon1 {
-    fn status(&self) -> fdo::Result<String>;
-    fn set_noise_mode(&self, mode: &str) -> fdo::Result<()>;
-}
-
-enum Command {
-    SetNoiseMode {
-        mode: NoiseMode,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-}
-
-struct Service {
-    status: watch::Receiver<String>,
-    commands: mpsc::Sender<Command>,
-}
-
-#[interface(name = "org.airpodslinux.Daemon1")]
-impl Service {
-    /// The text `airpods status` prints.
-    fn status(&self) -> String {
-        let mut status = self.status.borrow().clone();
-        if !process_running("mpris-proxy") {
-            status.push_str(
-                "warning: mpris-proxy (from BlueZ) isn't running, \
-                 so stem presses go to the iPhone while it's connected\n",
-            );
-        }
-        status
-    }
-
-    /// Switches the noise control mode and waits for the AirPods to confirm it.
-    async fn set_noise_mode(&self, mode: &str) -> fdo::Result<()> {
-        let mode = NoiseMode::from_name(mode)
-            .ok_or_else(|| fdo::Error::InvalidArgs(format!("unknown noise mode {mode:?}")))?;
-        let (reply, confirmation) = oneshot::channel();
-        self.commands
-            .send(Command::SetNoiseMode { mode, reply })
-            .await
-            .map_err(|_| fdo::Error::Failed("the daemon is stopping".into()))?;
-        match timeout(Duration::from_secs(1), confirmation).await {
-            Ok(Ok(result)) => result.map_err(fdo::Error::Failed),
-            Ok(Err(_)) => Err(fdo::Error::Failed("the AAP session closed".into())),
-            Err(_) => Err(fdo::Error::Failed(format!(
-                "the AirPods did not switch to {} within 1 s",
-                mode.name()
-            ))),
-        }
-    }
-}
-
 /// Whether a process named `name` runs, as `pgrep -x` tells.
 fn process_running(name: &str) -> bool {
     let Ok(processes) = std::fs::read_dir("/proc") else {
@@ -112,10 +54,6 @@ fn process_running(name: &str) -> bool {
 /// An open AAP session and what the AirPods reported in it.
 struct Session {
     socket: SeqPacket,
-    battery: Vec<Battery>,
-    noise_mode: Option<NoiseMode>,
-    /// Callers waiting for the AirPods to report the mode each asked for.
-    noise_waiters: Vec<(NoiseMode, oneshot::Sender<Result<(), String>>)>,
     switching: policy::State,
     /// What the last `PausePlayers` paused.
     paused_players: Vec<desktop::PlayerProxy<'static>>,
@@ -141,22 +79,11 @@ pub async fn run() -> anyhow::Result<()> {
     let local_address: Address = adapter.address().await?.parse()?;
     info!("AirPods {address}, local adapter {local_address}");
 
-    let (status_sender, status) = watch::channel(String::new());
-    let (command_sender, mut commands) = mpsc::channel(8);
     let bus = zbus::connection::Builder::session()
-        .name(SERVICE)
         // dbus-broker has no reply timeout: a hung media player would block us forever.
         .method_timeout(Duration::from_secs(2))
-        .serve_at(
-            PATH,
-            Service {
-                status,
-                commands: command_sender,
-            },
-        )
         .build()
-        .await
-        .context("serving the D-Bus interface")?;
+        .await?;
 
     let (category_sender, mut categories) = mpsc::channel(8);
     let desktop = desktop::watch(&bus, category_sender);
@@ -170,11 +97,8 @@ pub async fn run() -> anyhow::Result<()> {
     let mut connected_changes = device.receive_connected_changed().await;
     let mut bluez_owner_changes = device.inner().receive_owner_changed().await?;
     let mut session: Option<Session> = None;
-    // Why there's no session although BlueZ reports the AirPods connected.
-    let mut session_error: Option<String> = None;
     let mut buffer = [0u8; 4096];
     loop {
-        status_sender.send_replace(render(address, session.as_ref(), session_error.as_deref()));
         let result = tokio::select! {
             received = receive(session.as_ref(), &mut buffer) => match received {
                 Ok(0) => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
@@ -188,14 +112,16 @@ pub async fn run() -> anyhow::Result<()> {
                 let connected = change.context("BlueZ property stream ended")?.get().await?;
                 info!("AirPods {}", if connected { "connected" } else { "disconnected" });
                 session = None;
-                session_error = None;
                 if connected {
                     match open(address).await {
                         Ok(socket) => session = Some(Session::new(socket, local_address, local)),
-                        Err(error) => {
-                            warn!("AAP session failed to open: {error}");
-                            session_error = Some(error.to_string());
-                        }
+                        Err(error) => warn!("AAP session failed to open: {error}"),
+                    }
+                    if !process_running("mpris-proxy") {
+                        warn!(
+                            "mpris-proxy (from BlueZ) isn't running, \
+                             so stem presses go to the iPhone while it's connected"
+                        );
                     }
                 }
                 Ok(())
@@ -206,7 +132,6 @@ pub async fn run() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Some(command) = commands.recv() => on_command(session.as_mut(), command).await,
             Some(category) = categories.recv() => {
                 local = category;
                 match session.as_mut() {
@@ -222,7 +147,6 @@ pub async fn run() -> anyhow::Result<()> {
         if let Err(error) = result {
             warn!("AAP session ended: {error}");
             session = None;
-            session_error = Some(error.to_string());
         }
     }
 }
@@ -314,9 +238,6 @@ impl Session {
     fn new(socket: SeqPacket, local_address: Address, local: aap::Category) -> Self {
         Self {
             socket,
-            battery: Vec::new(),
-            noise_mode: None,
-            noise_waiters: Vec::new(),
             switching: policy::State::new(local_address, local),
             paused_players: Vec::new(),
         }
@@ -335,43 +256,7 @@ async fn on_packet(
     };
     info!("{message:?}");
     let actions = session.switching.on_message(&message);
-    match message {
-        Message::Battery(battery) => session.battery = battery,
-        Message::NoiseMode(mode) => {
-            session.noise_mode = Some(mode);
-            let confirmed = session
-                .noise_waiters
-                .extract_if(.., |(wanted, _)| *wanted == mode);
-            for (_, reply) in confirmed {
-                // The caller may have timed out and gone.
-                let _ = reply.send(Ok(()));
-            }
-        }
-        _ => {}
-    }
     execute(session, local_address, bus, actions).await
-}
-
-async fn on_command(session: Option<&mut Session>, command: Command) -> io::Result<()> {
-    match command {
-        Command::SetNoiseMode { mode, reply } => {
-            // The caller timed out while we were busy: don't act behind its back.
-            if reply.is_closed() {
-                return Ok(());
-            }
-            let Some(session) = session else {
-                let _ = reply.send(Err("the AirPods are not connected".into()));
-                return Ok(());
-            };
-            if session.noise_mode == Some(mode) {
-                let _ = reply.send(Ok(()));
-                return Ok(());
-            }
-            session.socket.send(&aap::set_noise_mode(mode)).await?;
-            session.noise_waiters.push((mode, reply));
-            Ok(())
-        }
-    }
 }
 
 async fn execute(
@@ -408,69 +293,6 @@ async fn execute(
         }
     }
     Ok(())
-}
-
-fn render(address: Address, session: Option<&Session>, session_error: Option<&str>) -> String {
-    let Some(session) = session else {
-        return match session_error {
-            Some(error) => {
-                format!("AirPods {address}: connected, but the AAP session failed: {error}\n")
-            }
-            None => format!("AirPods {address}: not connected\n"),
-        };
-    };
-    let switching = &session.switching;
-    let unknown = || "?".to_string();
-    let battery = match session.battery.as_slice() {
-        [] => unknown(),
-        battery => battery
-            .iter()
-            .map(render_battery)
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    let noise_mode = session
-        .noise_mode
-        .map_or_else(unknown, |mode| mode.name().into());
-    let buds_in_ear = switching
-        .buds_in_ear
-        .map_or_else(unknown, |count| count.to_string());
-    let hosts = match switching.hosts.as_deref() {
-        None => unknown(),
-        Some([]) => "none".to_string(),
-        Some(hosts) => hosts
-            .iter()
-            .map(Address::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    let owner = if switching.owner { "yes" } else { "no" };
-    let source = switching
-        .source
-        .map_or_else(unknown, |(host, kind)| format!("{host} ({kind:?})"));
-    format!(
-        "AirPods {address}: connected\n\
-         battery: {battery}\n\
-         noise mode: {noise_mode}\n\
-         buds in ear: {buds_in_ear}\n\
-         other hosts: {hosts}\n\
-         owner: {owner}\n\
-         audio source: {source}\n"
-    )
-}
-
-fn render_battery(battery: &Battery) -> String {
-    let component = match battery.component {
-        Component::Single => "AirPods",
-        Component::Left => "left",
-        Component::Right => "right",
-        Component::Case => "case",
-    };
-    match battery.charge {
-        Charge::Charging => format!("{component} {}% (charging)", battery.level),
-        Charge::Discharging => format!("{component} {}%", battery.level),
-        Charge::Disconnected => format!("{component} disconnected"),
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -510,19 +332,6 @@ mod tests {
         let this_test = std::fs::read_to_string("/proc/self/comm").unwrap();
         assert!(process_running(this_test.trim_end()));
         assert!(!process_running("no-such-process"));
-    }
-
-    #[test]
-    fn status_tells_a_failed_session_from_a_disconnection() {
-        let airpods = Address::new([0xF4, 0x33, 0xB7, 0x02, 0x77, 0x38]);
-        assert_eq!(
-            render(airpods, None, None),
-            "AirPods F4:33:B7:02:77:38: not connected\n"
-        );
-        assert_eq!(
-            render(airpods, None, Some("Connection refused")),
-            "AirPods F4:33:B7:02:77:38: connected, but the AAP session failed: Connection refused\n"
-        );
     }
 
     #[test]

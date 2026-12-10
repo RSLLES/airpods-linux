@@ -15,7 +15,6 @@ pub const NOTIFICATIONS: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0
 const HEADER: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
 const HANDSHAKE_REPLY: [u8; 4] = [0x01, 0x00, 0x04, 0x00];
 
-const BATTERY: u16 = 0x04;
 const EARS: u16 = 0x06;
 const CONTROL: u16 = 0x09;
 const AUDIO_SOURCE: u16 = 0x0E;
@@ -24,76 +23,12 @@ const RELAY_IN: u16 = 0x11;
 const HOSTS: u16 = 0x2E;
 
 const CONTROL_OWNERSHIP: u8 = 0x06;
-const CONTROL_NOISE_MODE: u8 = 0x0D;
 
 /// Audio category a host relays: 100 idle, 200 mic without call, 201 audio, 301 Now Playing, 501 call.
 pub type Category = u16;
 pub const IDLE: Category = 100;
 pub const NOW_PLAYING: Category = 301;
 pub const CALL: Category = 501;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoiseMode {
-    Off = 1,
-    Anc = 2,
-    Transparency = 3,
-    Adaptive = 4,
-}
-
-impl NoiseMode {
-    /// The mode named as on the command line.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "off" => Some(Self::Off),
-            "anc" => Some(Self::Anc),
-            "transparency" => Some(Self::Transparency),
-            "adaptive" => Some(Self::Adaptive),
-            _ => None,
-        }
-    }
-
-    /// The command-line name of the mode.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Anc => "anc",
-            Self::Transparency => "transparency",
-            Self::Adaptive => "adaptive",
-        }
-    }
-
-    fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
-            1 => Some(Self::Off),
-            2 => Some(Self::Anc),
-            3 => Some(Self::Transparency),
-            4 => Some(Self::Adaptive),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Component {
-    Single,
-    Right,
-    Left,
-    Case,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Charge {
-    Charging,
-    Discharging,
-    Disconnected,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Battery {
-    pub component: Component,
-    pub level: u8,
-    pub charge: Charge,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceType {
@@ -106,9 +41,7 @@ pub enum SourceType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     HandshakeReply,
-    Battery(Vec<Battery>),
     BudsInEar(u8),
-    NoiseMode(NoiseMode),
     Ownership(bool),
     AudioSource {
         host: Address,
@@ -135,7 +68,6 @@ pub fn parse(packet: &[u8]) -> Option<Message> {
     }
     let opcode = u16::from_le_bytes([*packet.get(4)?, *packet.get(5)?]);
     match opcode {
-        BATTERY => parse_battery(packet).map(Message::Battery),
         EARS => {
             let in_ear = packet
                 .get(6..8)?
@@ -145,7 +77,6 @@ pub fn parse(packet: &[u8]) -> Option<Message> {
             Some(Message::BudsInEar(in_ear as u8))
         }
         CONTROL => match (*packet.get(6)?, *packet.get(7)?) {
-            (CONTROL_NOISE_MODE, value) => NoiseMode::from_byte(value).map(Message::NoiseMode),
             (CONTROL_OWNERSHIP, value) => Some(Message::Ownership(value == 1)),
             _ => None,
         },
@@ -190,35 +121,6 @@ pub fn parse(packet: &[u8]) -> Option<Message> {
     }
 }
 
-fn parse_battery(packet: &[u8]) -> Option<Vec<Battery>> {
-    let count = usize::from(*packet.get(6)?);
-    let entries = packet.get(7..7 + count * 5)?;
-    let batteries = entries
-        .chunks(5)
-        .filter_map(|entry| {
-            let component = match entry[0] {
-                0x01 => Component::Single,
-                0x02 => Component::Right,
-                0x04 => Component::Left,
-                0x08 => Component::Case,
-                _ => return None,
-            };
-            let charge = match entry[3] {
-                0x01 => Charge::Charging,
-                0x02 => Charge::Discharging,
-                0x04 => Charge::Disconnected,
-                _ => return None,
-            };
-            Some(Battery {
-                component,
-                level: entry[2],
-                charge,
-            })
-        })
-        .collect();
-    Some(batteries)
-}
-
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -235,20 +137,12 @@ fn reversed_address(bytes: &[u8]) -> Address {
     address
 }
 
-fn control(id: u8, value: u8) -> Vec<u8> {
-    let mut packet = HEADER.to_vec();
-    packet.extend_from_slice(&[CONTROL as u8, 0x00, id, value, 0x00, 0x00, 0x00]);
-    packet
-}
-
-/// Asks the AirPods to switch to `mode`.
-pub fn set_noise_mode(mode: NoiseMode) -> Vec<u8> {
-    control(CONTROL_NOISE_MODE, mode as u8)
-}
-
 /// Takes (`true`) or releases (`false`) the AirPods.
 pub fn set_ownership(owns: bool) -> Vec<u8> {
-    control(CONTROL_OWNERSHIP, u8::from(owns))
+    let mut packet = HEADER.to_vec();
+    packet.extend_from_slice(&CONTROL.to_le_bytes());
+    packet.extend_from_slice(&[CONTROL_OWNERSHIP, u8::from(owns), 0x00, 0x00, 0x00]);
+    packet
 }
 
 fn relay(target: Address, dict: &[u8]) -> Vec<u8> {
@@ -449,42 +343,6 @@ mod tests {
     const APPLE_HIJACK: &str = "e5 4a 6c 6f 63 61 6c 73 63 6f 72 65 30 64 46 72 65 61 73 6f 6e 48 48 69 6a 61 63 6b 76 32 51 61 75 64 69 6f 52 6f 75 74 69 6e 67 53 63 6f 72 65 31 2d 01 5f 61 75 64 69 6f 52 6f 75 74 69 6e 67 53 65 74 4f 77 6e 65 72 73 68 69 70 54 6f 46 61 6c 73 65 01 4b 72 65 6d 6f 74 65 73 63 6f 72 65 a5";
 
     #[test]
-    fn parses_battery() {
-        let packet = hex("04 00 04 00 04 00 03 02 01 64 02 01 04 01 63 01 01 08 01 11 02 01");
-        let battery = |component, level, charge| Battery {
-            component,
-            level,
-            charge,
-        };
-        assert_eq!(
-            parse(&packet),
-            Some(Message::Battery(vec![
-                battery(Component::Right, 100, Charge::Discharging),
-                battery(Component::Left, 99, Charge::Charging),
-                battery(Component::Case, 17, Charge::Discharging),
-            ]))
-        );
-    }
-
-    #[test]
-    fn battery_skips_unknown_status() {
-        let packet = hex("04 00 04 00 04 00 02 02 01 64 00 01 04 01 63 02 01");
-        assert_eq!(
-            parse(&packet),
-            Some(Message::Battery(vec![Battery {
-                component: Component::Left,
-                level: 99,
-                charge: Charge::Discharging
-            }]))
-        );
-    }
-
-    #[test]
-    fn truncated_battery_is_ignored() {
-        assert_eq!(parse(&hex("04 00 04 00 04 00 02 02 01 64 02 01")), None);
-    }
-
-    #[test]
     fn counts_buds_in_ear() {
         assert_eq!(
             parse(&hex("04 00 04 00 06 00 00 00")),
@@ -503,10 +361,6 @@ mod tests {
     #[test]
     fn parses_control() {
         assert_eq!(
-            parse(&hex("04 00 04 00 09 00 0D 03 00 00 00")),
-            Some(Message::NoiseMode(NoiseMode::Transparency))
-        );
-        assert_eq!(
             parse(&hex("04 00 04 00 09 00 06 01 00 00 00")),
             Some(Message::Ownership(true))
         );
@@ -519,10 +373,6 @@ mod tests {
 
     #[test]
     fn builds_control() {
-        assert_eq!(
-            set_noise_mode(NoiseMode::Anc),
-            hex("04 00 04 00 09 00 0D 02 00 00 00")
-        );
         assert_eq!(set_ownership(true), hex("04 00 04 00 09 00 06 01 00 00 00"));
         assert_eq!(
             set_ownership(false),

@@ -22,11 +22,11 @@ pub enum Action {
 pub struct State {
     local_address: Address,
     /// Changes only on ownership reports, never when we send.
-    pub owner: bool,
+    owner: bool,
     /// Other hosts connected to the AirPods; None until reported.
-    pub hosts: Option<Vec<Address>>,
-    pub source: Option<(Address, SourceType)>,
-    pub buds_in_ear: Option<u8>,
+    hosts: Option<Vec<Address>>,
+    source: Option<(Address, SourceType)>,
+    buds_in_ear: Option<u8>,
     remote_category: HashMap<Address, Category>,
     local: Category,
     /// Take once the reports allow it: we were playing when the AirPods connected.
@@ -119,7 +119,7 @@ impl State {
                     self.ear_paused = false;
                 }
             }
-            Message::HandshakeReply | Message::Battery(_) | Message::NoiseMode(_) => {}
+            Message::HandshakeReply => {}
         }
         actions
     }

@@ -25,16 +25,9 @@ At the time of writing, it has only been tested with my AirPods Pro 3 (firmware 
    systemctl --user enable --now airpods
    ```
 
-## Usage
-```
-airpods status
-airpods noise anc|transparency|adaptive|off
-```
-- The binary is `~/.cargo/bin/airpods`; add `~/.cargo/bin` to your `PATH`, or use the full path.
-- `noise` exits non-zero if the AirPods don't confirm. In testing they refused `off`; enabling "Off" among the AirPods' listening modes on the iPhone should allow it.
-- KDE shortcut: System Settings → Keyboard → Shortcuts → Add New → Command, e.g. `~/.cargo/bin/airpods noise anc`.
-- `status` ends with a warning when `mpris-proxy` isn't running.
-- Logs: `journalctl --user -u airpods`. To see every packet, add `Environment=RUST_LOG=airpods=debug` with `systemctl --user edit airpods`.
+## Logs
+- `journalctl --user -u airpods` shows each AirPods report and what the daemon does about it, and warns when `mpris-proxy` isn't running.
+- To see every packet, add `Environment=RUST_LOG=airpods=debug` with `systemctl --user edit airpods`.
 
 ## Upgrade paths
 - **LC3 mic:** a one-line PipeWire patch (see `research.md`).
