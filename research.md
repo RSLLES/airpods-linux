@@ -154,3 +154,21 @@ isn't seen as a call (inferred from the code, not tested).
   - Presses then went to the laptop while it held the AirPods, and to the iPhone while it did; three tries each.
   - That the AirPods pick the host reporting a player is inferred from this before/after, not documented.
 - **Next/Previous:** nothing reached Helium on a single YouTube video, which reports `CanGoNext` and `CanGoPrevious` false.
+
+## Drops on bud removal (2026-12-10)
+- **Symptom:** taking a bud out sometimes disconnected the laptop, with "Connection reset by peer" on the AAP socket.
+- **Cause, from btmon captures:**
+  - One bud, the primary, holds the links to the hosts. The ear report (0x06) gives its state first, then the other bud's: 0 in ear, 1 out, 2 in case.
+  - Taking out the primary makes the AirPods move the links to the other bud. They resend 0x08 (bud role: 01 left primary, 02 right primary) and their device descriptions, now with the other bud's serial.
+  - The AirPods then often end the laptop's link themselves, with HCI reason 0x14 (Low Resources) or 0x15 (Power Off). The laptop sends nothing before.
+  - Primary taken out: 4 times, 3 drops. Other bud: 7 times, no drop. With the daemon stopped (no AAP channel), the drops still happen, with 0x14.
+  - Before one 0x15 drop, the laptop's status byte in the host list (0x2E) went from `02` to `00`, as before the drops of [LibrePods #782](https://github.com/librepods-org/librepods/issues/782).
+- **Apple's design:** the new primary takes the old one's address, and "the role swap can be transparent to the companion device" ([US10142750B2](https://patents.google.com/patent/US10142750B2/en)).
+  - Nobody documents the AirPods dropping a host after a swap, or what a Mac does to keep its link.
+  - The [apple-wireshark](https://github.com/pabloaul/apple-wireshark/blob/HEAD/plugins/aacp/aacp_enums.lua) dissector guesses at "Bud Swap 2.0" opcodes (0x47–0x4A); none appear in these captures.
+- **Apple hosts get dropped too:** a Mac evicted with 0x14 "reconnects by itself after about 45 s" ([mhijazi1/librepods #308](https://github.com/mhijazi1/librepods/issues/308)).
+- **BlueZ doesn't reconnect:** `plugins/policy.c` retries only after a timeout or a local suspend, not when the remote ends the link.
+- **While the laptop plays,** 6 removals alternating the buds caused no handover.
+- **Fix:** the daemon reconnects 2 s after the AirPods end the session while a bud is in an ear.
+  - Tried twice: the AAP session was open again 4–5 s after each drop.
+- **Untested:** whether the drops happen without the Apple DeviceID.

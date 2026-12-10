@@ -22,6 +22,7 @@ const AAP_UUID: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
 
 #[proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
 trait Device1 {
+    fn connect(&self) -> zbus::Result<()>;
     #[zbus(property)]
     fn connected(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -146,9 +147,25 @@ pub async fn run() -> anyhow::Result<()> {
         };
         if let Err(error) = result {
             warn!("AAP session ended: {error}");
-            session = None;
+            let worn = session
+                .take()
+                .is_some_and(|session| session.switching.bud_in_ear());
+            if worn && error.kind() == io::ErrorKind::ConnectionReset {
+                reconnect(device.clone());
+            }
         }
     }
+}
+
+/// Connects the AirPods again in 2 s: they drop us when the bud holding their links leaves the ear.
+fn reconnect(device: Device1Proxy<'static>) {
+    info!("the AirPods dropped us while worn: reconnecting in 2 s");
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(2)).await;
+        if let Err(error) = device.connect().await {
+            warn!("reconnecting the AirPods failed: {error}");
+        }
+    });
 }
 
 /// Fails unless every adapter presents Apple's DeviceID, without which the AirPods refuse to switch.

@@ -189,7 +189,8 @@ impl State {
         !self.owner && other_host && self.bud_in_ear() && self.local >= remote
     }
 
-    fn bud_in_ear(&self) -> bool {
+    /// Whether the last report had a bud in an ear.
+    pub fn bud_in_ear(&self) -> bool {
         self.buds_in_ear.is_some_and(|count| count > 0)
     }
 }
