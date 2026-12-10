@@ -11,9 +11,20 @@ pub const FEATURES: [u8; 14] = [
     0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 pub const NOTIFICATIONS: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+/// Makes the AirPods stream their mic as AAC-ELD frames, alongside A2DP.
+pub const MIC_START: [u8; 19] = [
+    0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00, 0x00,
+    0x04, 0x96, 0x00,
+];
+pub const MIC_STOP: [u8; 12] = [
+    0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01,
+];
 
 const HEADER: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
 const HANDSHAKE_REPLY: [u8; 4] = [0x01, 0x00, 0x04, 0x00];
+/// Opcode 0x58, subtype 1.
+const MIC_AUDIO: [u8; 4] = [0x58, 0x00, 0x01, 0x00];
+const MIC_AUDIO_HEADER_LENGTH: usize = 22;
 
 const EARS: u16 = 0x06;
 const CONTROL: u16 = 0x09;
@@ -119,6 +130,21 @@ pub fn parse(packet: &[u8]) -> Option<Message> {
         }
         _ => None,
     }
+}
+
+/// The AAC-ELD frames of a mic audio packet, or None for any other packet.
+pub fn mic_frames(packet: &[u8]) -> Option<Vec<&[u8]>> {
+    if !packet.starts_with(&HEADER) || packet.get(4..8)? != MIC_AUDIO {
+        return None;
+    }
+    let mut frames = Vec::new();
+    let mut rest = packet.get(MIC_AUDIO_HEADER_LENGTH..)?;
+    while let [_timestamp, _, _, _, length, after_length @ ..] = rest {
+        let (frame, after_frame) = after_length.split_at_checked(usize::from(*length))?;
+        frames.push(frame);
+        rest = after_frame;
+    }
+    Some(frames)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -406,6 +432,29 @@ mod tests {
         assert_eq!(
             parse(&hex("04 00 04 00 2E 00 00 00 00")),
             Some(Message::Hosts(vec![]))
+        );
+    }
+
+    // The smallest audio packet of a 10 s capture from AirPods Pro 3: four frames of 71 bytes.
+    const MIC_AUDIO_PACKET: &str = "04 00 04 00 58 00 01 00 3c 01 58 00 01 00 36 01 18 4b b5 fa 56 00 94 68 03 00 47 9c 6a 98 8d 70 af fd b5 77 a9 32 ae 6a a4 85 25 73 c3 54 c2 ea 47 ed e8 b0 36 cd c8 03 02 64 15 67 d6 0b 40 e6 e3 44 ee 1a 53 42 d2 ef 22 b9 42 11 00 0d d3 ce e5 97 3a 40 70 26 64 4e 63 dc 03 5a 4f a2 b7 78 16 00 48 69 03 00 47 9c 6a 8a cb 55 3c ff a7 9c d7 1b 96 96 33 8a 54 66 fc b0 16 de 46 e5 fa aa 9e 04 75 67 4b f4 9f 12 7b c2 ea a5 10 70 98 1c ef 7b a1 43 7b be bd ca 61 9b 89 2e 8a a8 4b 55 b9 eb a2 ba b7 c6 f6 86 be 55 f5 ee 79 00 fc 69 03 00 47 9a 6a 92 c4 46 28 5f 1f e2 3a e3 1c f1 68 40 2b c7 b3 34 c0 ea 61 d4 54 2d 2d 3a 41 02 16 34 23 65 a8 00 df 99 a5 c5 5e 18 3b 7f ce 05 81 05 75 8f 1c fd e8 d2 c3 cb f0 eb ad 71 ab 0f 71 ca f5 d5 73 c4 fb 7b a7 60 b0 6a 03 00 47 99 6a 92 a7 45 3f 1f af 55 a9 4a 97 0a ba 81 5d f4 a0 8f cf dc 78 d4 c9 2f a4 5d 2f 00 c8 41 92 32 de 83 ab 81 70 8d 70 f1 d7 ca b7 17 33 da bd 94 03 ab d4 00 85 25 a5 a4 9a c6 95 73 c0 49 66 34 35 37 cd ff 59 77";
+
+    #[test]
+    fn splits_mic_audio_into_frames() {
+        let packet = hex(MIC_AUDIO_PACKET);
+        let frames = mic_frames(&packet).unwrap();
+        assert_eq!(
+            frames.iter().map(|frame| frame.len()).collect::<Vec<_>>(),
+            [71; 4]
+        );
+        assert_eq!(frames[0][..2], [0x9C, 0x6A]);
+        assert_eq!(frames[3][69..], [0x59, 0x77]);
+    }
+
+    #[test]
+    fn mic_acknowledgement_is_not_audio() {
+        assert_eq!(
+            mic_frames(&hex("04 00 04 00 58 00 00 00 03 00 01 01 01")),
+            None
         );
     }
 

@@ -1,6 +1,7 @@
 mod aap;
 mod daemon;
 mod desktop;
+mod mic;
 mod policy;
 
 #[tokio::main(flavor = "current_thread")]

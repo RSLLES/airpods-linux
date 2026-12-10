@@ -16,6 +16,7 @@ use zbus::{Connection, OwnedObjectPath, fdo, proxy};
 
 use crate::aap::{self, Message};
 use crate::desktop;
+use crate::mic::Mic;
 use crate::policy::{self, Action};
 
 const AAP_UUID: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
@@ -52,12 +53,13 @@ fn process_running(name: &str) -> bool {
     })
 }
 
-/// An open AAP session and what the AirPods reported in it.
+/// An open AAP session, what the AirPods reported in it, and their mic.
 struct Session {
     socket: SeqPacket,
     switching: policy::State,
     /// What the last `PausePlayers` paused.
     paused_players: Vec<desktop::PlayerProxy<'static>>,
+    mic: Mic,
 }
 
 /// Runs until BlueZ, PipeWire or a bus goes away.
@@ -86,12 +88,12 @@ pub async fn run() -> anyhow::Result<()> {
         .build()
         .await?;
 
-    let (category_sender, mut categories) = mpsc::channel(8);
-    let desktop = desktop::watch(&bus, category_sender);
+    let (activity_sender, mut activities) = mpsc::channel(8);
+    let desktop = desktop::watch(&bus, activity_sender);
     tokio::pin!(desktop);
     let mut local = tokio::select! {
         Err(error) = &mut desktop => return Err(error),
-        Some(category) = categories.recv() => category,
+        Some(activity) = activities.recv() => activity.category,
     };
 
     // Yields the current value first.
@@ -105,7 +107,14 @@ pub async fn run() -> anyhow::Result<()> {
                 Ok(0) => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
                 Ok(length) => {
                     let session = session.as_mut().expect("received from a session");
-                    on_packet(session, local_address, &bus, &buffer[..length]).await
+                    let packet = &buffer[..length];
+                    match aap::mic_frames(packet) {
+                        Some(frames) => {
+                            session.mic.feed(&frames).context("feeding the AirPods mic")?;
+                            Ok(())
+                        }
+                        None => on_packet(session, local_address, &bus, packet).await,
+                    }
                 }
                 Err(error) => Err(error),
             },
@@ -115,7 +124,7 @@ pub async fn run() -> anyhow::Result<()> {
                 session = None;
                 if connected {
                     match open(address).await {
-                        Ok(socket) => session = Some(Session::new(socket, local_address, local)),
+                        Ok(socket) => session = Some(Session::new(socket, local_address, local)?),
                         Err(error) => warn!("AAP session failed to open: {error}"),
                     }
                     if !process_running("mpris-proxy") {
@@ -133,12 +142,15 @@ pub async fn run() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Some(category) = categories.recv() => {
-                local = category;
+            Some(activity) = activities.recv() => {
+                local = activity.category;
                 match session.as_mut() {
                     Some(session) => {
                         let actions = session.switching.on_local(local);
-                        execute(session, local_address, &bus, actions).await
+                        match execute(session, local_address, &bus, actions).await {
+                            Ok(()) => follow_recording(session, activity.airpods_mic_recorded).await,
+                            error => error,
+                        }
                     }
                     None => Ok(()),
                 }
@@ -252,13 +264,33 @@ async fn receive(session: Option<&Session>, buffer: &mut [u8]) -> io::Result<usi
 }
 
 impl Session {
-    fn new(socket: SeqPacket, local_address: Address, local: aap::Category) -> Self {
-        Self {
+    fn new(
+        socket: SeqPacket,
+        local_address: Address,
+        local: aap::Category,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
             socket,
             switching: policy::State::new(local_address, local),
             paused_players: Vec::new(),
-        }
+            mic: Mic::new()?,
+        })
     }
+}
+
+/// Makes the AirPods stream their mic exactly while an app records from it.
+async fn follow_recording(session: &mut Session, recorded: bool) -> io::Result<()> {
+    if recorded == session.mic.streaming() {
+        return Ok(());
+    }
+    if recorded {
+        session.mic.start();
+        session.socket.send(&aap::MIC_START).await?;
+    } else {
+        session.socket.send(&aap::MIC_STOP).await?;
+        session.mic.stop();
+    }
+    Ok(())
 }
 
 async fn on_packet(

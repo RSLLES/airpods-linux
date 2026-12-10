@@ -15,6 +15,7 @@ use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, MessageStream, fdo, proxy};
 
 use crate::aap::{CALL, Category, IDLE, NOW_PLAYING};
+use crate::mic;
 
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 
@@ -29,10 +30,17 @@ pub trait Player {
     fn playback_status(&self) -> zbus::Result<String>;
 }
 
-/// Sends the desktop's category, then each change of it; returns only on failure.
+/// What the desktop does with audio.
+#[derive(Debug)]
+pub struct Activity {
+    pub category: Category,
+    pub airpods_mic_recorded: bool,
+}
+
+/// Sends the desktop's activity, then again after every event; returns only on failure.
 pub async fn watch(
     bus: &Connection,
-    categories: mpsc::Sender<Category>,
+    activities: mpsc::Sender<Activity>,
 ) -> anyhow::Result<Infallible> {
     let mut pactl = Command::new("pactl")
         .arg("subscribe")
@@ -63,23 +71,28 @@ pub async fn watch(
         MessageStream::for_match_rule(players_coming_and_going, &signals, None).await?,
     );
 
-    let mut capture = capture_category().await?;
+    let (mut capture, mut airpods_mic_recorded) = read_capture().await?;
     let mut playing = !playing_players(bus).await?.is_empty();
-    let mut sent = None;
+    let mut logged = None;
     loop {
         let category = capture.max(if playing { NOW_PLAYING } else { IDLE });
-        if sent != Some(category) {
+        if logged != Some(category) {
             info!("local category {category}");
-            categories.send(category).await?;
-            sent = Some(category);
+            logged = Some(category);
         }
+        activities
+            .send(Activity {
+                category,
+                airpods_mic_recorded,
+            })
+            .await?;
         tokio::select! {
             line = pactl_events.next_line() => {
                 let Some(line) = line? else {
                     bail!("pactl subscribe exited");
                 };
                 if line.contains(" on source-output ") {
-                    capture = capture_category().await?;
+                    (capture, airpods_mic_recorded) = read_capture().await?;
                 }
             }
             event = player_events.next() => {
@@ -133,8 +146,8 @@ async fn playing_players(bus: &Connection) -> anyhow::Result<Vec<PlayerProxy<'st
     Ok(playing)
 }
 
-/// The category from capture streams: a call or idle.
-async fn capture_category() -> anyhow::Result<Category> {
+/// From capture streams: a call or idle, and whether one records the AirPods mic.
+async fn read_capture() -> anyhow::Result<(Category, bool)> {
     Ok(classify_capture(
         &pactl_list("source-outputs").await?,
         &pactl_list("sources").await?,
@@ -156,7 +169,7 @@ async fn pactl_list(kind: &str) -> anyhow::Result<Vec<Value>> {
 }
 
 /// Any mic capture counts as a call: browsers don't tag WebRTC capture with `media.role`.
-fn classify_capture(source_outputs: &[Value], sources: &[Value]) -> Category {
+fn classify_capture(source_outputs: &[Value], sources: &[Value]) -> (Category, bool) {
     let source_name = |index: &Value| {
         sources
             .iter()
@@ -170,11 +183,15 @@ fn classify_capture(source_outputs: &[Value], sources: &[Value]) -> Category {
             || source_name(&output["source"]).is_some_and(|name| name.ends_with(".monitor"));
         !monitor
     };
-    if source_outputs.iter().any(records_a_mic) {
-        CALL
-    } else {
-        IDLE
-    }
+    let recordings: Vec<&Value> = source_outputs
+        .iter()
+        .filter(|output| records_a_mic(output))
+        .collect();
+    let category = if recordings.is_empty() { IDLE } else { CALL };
+    let airpods_mic_recorded = recordings
+        .iter()
+        .any(|output| source_name(&output["source"]) == Some(mic::NODE_NAME));
+    (category, airpods_mic_recorded)
 }
 
 #[cfg(test)]
@@ -187,6 +204,7 @@ mod tests {
         vec![
             json!({"index": 53, "name": "alsa_output.pci-0000_05_00.6.HiFi__Speaker__sink.monitor"}),
             json!({"index": 54, "name": "alsa_input.pci-0000_05_00.6.HiFi__Mic1__source"}),
+            json!({"index": 55, "name": "airpods_mic"}),
         ]
     }
 
@@ -201,7 +219,13 @@ mod tests {
             54,
             json!({"application.name": "Zen", "media.name": "Visio - call"}),
         )];
-        assert_eq!(classify_capture(&outputs, &sources()), CALL);
+        assert_eq!(classify_capture(&outputs, &sources()), (CALL, false));
+    }
+
+    #[test]
+    fn airpods_mic_capture_is_a_call_on_the_airpods_mic() {
+        let outputs = [capture(55, json!({"application.name": "Discord"}))];
+        assert_eq!(classify_capture(&outputs, &sources()), (CALL, true));
     }
 
     #[test]
@@ -210,12 +234,13 @@ mod tests {
             capture(53, json!({"media.role": "phone"})),
             capture(54, json!({"media.role": "phone", "stream.monitor": "true"})),
             capture(54, json!({"stream.capture.sink": "true"})),
+            capture(55, json!({"stream.monitor": "true"})),
         ];
-        assert_eq!(classify_capture(&outputs, &sources()), IDLE);
+        assert_eq!(classify_capture(&outputs, &sources()), (IDLE, false));
     }
 
     #[test]
     fn no_capture_is_idle() {
-        assert_eq!(classify_capture(&[], &sources()), IDLE);
+        assert_eq!(classify_capture(&[], &sources()), (IDLE, false));
     }
 }
