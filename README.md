@@ -31,6 +31,9 @@ At the time of writing, it has only been tested with my AirPods Pro 3 (firmware 
    pactl set-default-source airpods_mic
    ```
 
+## Known issue
+If music is playing when an app stops recording from the AirPods mic, the music may continue on one bud only. A pause of more than 5 s restores both.
+
 ## Logs
 - `journalctl --user -u airpods` shows each AirPods report and what the daemon does about it, and warns when `mpris-proxy` isn't running.
 - To see every packet, add `Environment=RUST_LOG=airpods=debug` with `systemctl --user edit airpods`.

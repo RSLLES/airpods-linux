@@ -14,6 +14,8 @@ use tokio::process::{Child, Command};
 pub const NODE_NAME: &str = "airpods_mic";
 const RATE: u32 = 64_000;
 const FRAME_SAMPLES: usize = 480;
+/// +12 dB: the AirPods send this stream about 9 dB quieter than their headset-profile mic.
+const GAIN: i16 = 4;
 /// AAC-ELD, mono, 480-sample frames, coded with the 48 kHz tables although the AirPods send
 /// 64,000 samples per second.
 const AUDIO_SPECIFIC_CONFIG: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
@@ -112,7 +114,10 @@ impl Mic {
                 stream.undecodable_frames += 1;
                 continue;
             }
-            let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            let bytes: Vec<u8> = pcm
+                .iter()
+                .flat_map(|sample| sample.saturating_mul(GAIN).to_le_bytes())
+                .collect();
             // 960 bytes is under PIPE_BUF: each write is whole or fails, never splits a sample.
             match fifo.try_write(&bytes) {
                 Ok(_) => {}
