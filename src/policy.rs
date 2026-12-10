@@ -85,7 +85,10 @@ impl State {
                 let previous = self.buds_in_ear.replace(count);
                 let removed = previous.is_some_and(|previous| count < previous);
                 let returned = previous.is_some_and(|previous| count > previous);
-                if removed && self.source == Some((self.local_address, SourceType::Media)) {
+                if removed
+                    && self.local >= NOW_PLAYING
+                    && self.source == Some((self.local_address, SourceType::Media))
+                {
                     info!("a bud left an ear");
                     actions.push(Action::PausePlayers);
                     self.ear_paused = true;
@@ -450,6 +453,7 @@ mod tests {
     /// A session where the AirPods play the laptop's media.
     fn local_media_session() -> State {
         let mut state = session(SourceType::None);
+        state.on_local(NOW_PLAYING);
         state.on_message(&Message::AudioSource {
             host: LOCAL,
             kind: SourceType::Media,
