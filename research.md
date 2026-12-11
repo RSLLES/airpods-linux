@@ -79,8 +79,8 @@ isn't seen as a call (inferred from the code, not tested).
 
 ## 2. Microphone for calls
 - **What the AirPods do vs what the Mac does:**
-  - The mics and the H2 chip's noise reduction are in the buds.
-  - Apple's "Voice Isolation" for calls requires an Apple device, and Apple doesn't say how much of it runs on the buds. [apple.com/airpods-pro](https://www.apple.com/airpods-pro/)
+  - The mics are in the buds. The H2 chip reduces noise on the headset-profile mic only: the hi-res mic's AAP stream comes without it.
+  - Apple's "Voice Isolation" for calls requires an Apple device: its machine learning runs "on the H2 chip in AirPods Pro and the paired iPhone, iPad, or Mac". [Apple Newsroom, June 2024](https://www.apple.com/newsroom/2024/06/airpods-introduce-convenient-ways-to-communicate-and-interact/)
   - The Mac's "Mic Mode" (Voice Isolation / Wide Spectrum) is a macOS feature that works with any mic. [Apple Mac help](https://support.apple.com/en-au/guide/mac-help/mchle82b42f0/13.0/mac/13.0)
   - On Linux, Discord's Krisp and Zoom's noise suppression do the same job.
 - **The real gap is the Bluetooth link:**
@@ -178,7 +178,7 @@ isn't seen as a call (inferred from the code, not tested).
 - **Format:** mono, 480-sample frames, coded with the 48 kHz tables but sent at 133.35 frames/s, so 64,000 samples/s. FDK decoded 1,336 frames without error.
 - **Quality, 10 s of reading each:**
   - bandwidth up to about 12 kHz, against 8 kHz for the headset profile's mSBC;
-  - about 9 dB quieter (−40.2 vs −31.5 LUFS), so the daemon applies +12 dB: −25.3 LUFS, peaks at −6.8 dBFS.
+  - about 9 dB quieter (−40.2 vs −31.5 LUFS), so the daemon applies +12 dB: −25.3 LUFS, peaks at −6.8 dBFS. A look-ahead limiter keeps louder peaks under −1 dBFS.
 - **Integration:** PipeWire's pipe-tunnel module reads the decoded audio from a FIFO and exposes it as the source `airpods_mic`, with 128 ms of buffer. Music stays on A2DP meanwhile.
 - **Tested:**
   - a 5 min Visio call in Zen: the mic started and stopped with the call. Taking each bud out and back in caused no drop and no PipeWire error;

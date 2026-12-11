@@ -5,7 +5,7 @@ A minimalist daemon (vibe-coded with Claude) that makes AirPods Pro 3 behave on 
 It includes:
 - pause/play when one bud is removed,
 - interaction with another device, like with an iPhone,
-- and high-quality mic stream (with a minimal equalizer curve).
+- and high-quality mic stream (with a minimal equalizer curve and a peak limiter).
 
 Everything else (music, battery, and stem presses) is handled by well-established libraries (PipeWire, WirePlumber and BlueZ).
 

@@ -22,6 +22,15 @@ const SHELF_DB: f64 = 11.0;
 /// +9.5 dB, so that speech, which the shelf raises by about 3 dB, comes out 12 dB louder than sent:
 /// the AirPods send this stream about 9 dB quieter than their headset-profile mic.
 const GAIN: f64 = 3.0;
+/// The limiter's ceiling: a 1 dB margin for the peaks between samples that resampling can reveal,
+/// as EBU R 128's −1 dBTP.
+const CEILING_DB: f64 = -1.0;
+/// 5 ms, FFmpeg alimiter's default attack.
+const LOOKAHEAD: usize = RATE as usize / 200;
+/// x42 dpl's attack: within e^-10 of its target by the time the peak leaves the look-ahead.
+const ATTACK: f64 = 10.0 / LOOKAHEAD as f64;
+/// A 50 ms time constant, FFmpeg alimiter's default release.
+const RELEASE: f64 = 1.0 / (0.05 * RATE as f64);
 /// AAC-ELD, mono, 480-sample frames, coded with the 48 kHz tables although the AirPods send
 /// 64,000 samples per second.
 const AUDIO_SPECIFIC_CONFIG: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
@@ -39,6 +48,7 @@ struct Stream {
     /// Opened at the first frame, by when the source's FIFO exists.
     fifo: Option<pipe::Sender>,
     shelf: Shelf,
+    limiter: Limiter,
     undecodable_frames: usize,
 }
 
@@ -79,6 +89,60 @@ impl Shelf {
         self.x = [x, self.x[0]];
         self.y = [y, self.y[0]];
         y
+    }
+}
+
+/// A look-ahead peak limiter after x42's dpl, Fons Adriaensen's design: the gain falls to what the
+/// loudest sample ahead allows before it comes out, and rises back once it has passed.
+struct Limiter {
+    ceiling: f64,
+    /// The samples ahead of the output, oldest at `next`.
+    delay_line: [f64; LOOKAHEAD],
+    next: usize,
+    /// The largest magnitude in the delay line, and for how many more samples it stays there.
+    peak: f64,
+    peak_lifetime: usize,
+    gain: f64,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self {
+            ceiling: f64::from(i16::MAX) * 10f64.powf(CEILING_DB / 20.0),
+            delay_line: [0.0; LOOKAHEAD],
+            next: 0,
+            peak: 0.0,
+            peak_lifetime: LOOKAHEAD,
+            gain: 1.0,
+        }
+    }
+
+    /// Takes a sample and returns the one from `LOOKAHEAD - 1` samples before, limited.
+    fn process(&mut self, sample: f64) -> f64 {
+        let newest = self.next;
+        self.delay_line[newest] = sample;
+        self.next = (newest + 1) % LOOKAHEAD;
+        if sample.abs() >= self.peak {
+            self.peak = sample.abs();
+            self.peak_lifetime = LOOKAHEAD;
+        } else {
+            self.peak_lifetime -= 1;
+            if self.peak_lifetime == 0 {
+                self.peak = sample.abs();
+                self.peak_lifetime = LOOKAHEAD;
+                for age in 1..LOOKAHEAD {
+                    let magnitude = self.delay_line[(newest + LOOKAHEAD - age) % LOOKAHEAD].abs();
+                    if magnitude > self.peak {
+                        self.peak = magnitude;
+                        self.peak_lifetime = LOOKAHEAD - age;
+                    }
+                }
+            }
+        }
+        let target = (self.ceiling / self.peak).min(1.0);
+        let rate = if target < self.gain { ATTACK } else { RELEASE };
+        self.gain += rate * (target - self.gain);
+        self.delay_line[self.next] * self.gain
     }
 }
 
@@ -127,6 +191,7 @@ impl Mic {
             decoder,
             fifo: None,
             shelf: Shelf::new(),
+            limiter: Limiter::new(),
             undecodable_frames: 0,
         });
         info!("AirPods mic streaming");
@@ -166,7 +231,8 @@ impl Mic {
                 .iter()
                 // `as` saturates at the i16 range.
                 .flat_map(|&sample| {
-                    ((stream.shelf.process(f64::from(sample)) * GAIN) as i16).to_le_bytes()
+                    let amplified = stream.shelf.process(f64::from(sample)) * GAIN;
+                    (stream.limiter.process(amplified) as i16).to_le_bytes()
                 })
                 .collect();
             // 960 bytes is under PIPE_BUF: each write is whole or fails, never splits a sample.
@@ -199,5 +265,56 @@ mod tests {
         assert!(shelf_gain_db(50.0).abs() < 0.2);
         assert!((shelf_gain_db(500.0) - 5.5).abs() < 0.2);
         assert!((shelf_gain_db(10_000.0) - 11.0).abs() < 0.2);
+    }
+
+    fn sine_1khz(dbfs: f64, seconds: f64) -> impl Iterator<Item = f64> {
+        let amplitude = f64::from(i16::MAX) * 10f64.powf(dbfs / 20.0);
+        let samples = (seconds * f64::from(RATE)) as u32;
+        (0..samples).map(move |n| amplitude * (TAU * 1000.0 * f64::from(n) / f64::from(RATE)).sin())
+    }
+
+    fn peak_dbfs(samples: &[f64]) -> f64 {
+        let peak = samples.iter().fold(0.0, |peak: f64, y| peak.max(y.abs()));
+        20.0 * (peak / f64::from(i16::MAX)).log10()
+    }
+
+    #[test]
+    fn limiter_holds_a_burst_under_the_ceiling_then_recovers() {
+        let mut limiter = Limiter::new();
+        let output: Vec<f64> = sine_1khz(12.0, 0.1)
+            .chain(sine_1khz(-6.0, 0.5))
+            .map(|sample| limiter.process(sample))
+            .collect();
+        assert!(peak_dbfs(&output) < CEILING_DB + 0.01);
+        let last_10_ms = &output[output.len() - RATE as usize / 100..];
+        assert!((peak_dbfs(last_10_ms) + 6.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn limiter_holds_the_next_peak_when_the_loudest_leaves() {
+        let mut limiter = Limiter::new();
+        let loudest = 2.0 * f64::from(i16::MAX);
+        let mut input = vec![0.0; 2 * LOOKAHEAD];
+        input[0] = loudest;
+        input[LOOKAHEAD / 2] = 0.99 * loudest;
+        let output: Vec<f64> = input
+            .iter()
+            .map(|&sample| limiter.process(sample))
+            .collect();
+        assert!(peak_dbfs(&output) < CEILING_DB + 0.01);
+    }
+
+    #[test]
+    fn limiter_only_delays_sound_under_the_ceiling() {
+        let mut limiter = Limiter::new();
+        let input: Vec<f64> = sine_1khz(-2.0, 0.1).collect();
+        let output: Vec<f64> = input
+            .iter()
+            .map(|&sample| limiter.process(sample))
+            .collect();
+        assert_eq!(
+            output[LOOKAHEAD - 1..],
+            input[..input.len() + 1 - LOOKAHEAD]
+        );
     }
 }
