@@ -1,5 +1,6 @@
 //! The AirPods' mic as a PipeWire source, fed with the AAC-ELD frames they send over AAP.
 
+use std::f64::consts::TAU;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -14,8 +15,13 @@ use tokio::process::{Child, Command};
 pub const NODE_NAME: &str = "airpods_mic";
 const RATE: u32 = 64_000;
 const FRAME_SAMPLES: usize = 480;
-/// +12 dB: the AirPods send this stream about 9 dB quieter than their headset-profile mic.
-const GAIN: i16 = 4;
+/// The AirPods send this stream muffled: against the average speech spectrum (ANSI S3.5), it has too
+/// much bass for its presence, by about 11 dB. A high shelf of +11 dB above 500 Hz evens it out.
+const SHELF_HZ: f64 = 500.0;
+const SHELF_DB: f64 = 11.0;
+/// +9.5 dB, so that speech, which the shelf raises by about 3 dB, comes out 12 dB louder than sent:
+/// the AirPods send this stream about 9 dB quieter than their headset-profile mic.
+const GAIN: f64 = 3.0;
 /// AAC-ELD, mono, 480-sample frames, coded with the 48 kHz tables although the AirPods send
 /// 64,000 samples per second.
 const AUDIO_SPECIFIC_CONFIG: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
@@ -32,7 +38,48 @@ struct Stream {
     decoder: Decoder,
     /// Opened at the first frame, by when the source's FIFO exists.
     fifo: Option<pipe::Sender>,
+    shelf: Shelf,
     undecodable_frames: usize,
+}
+
+/// The high shelf, as a biquad from Robert Bristow-Johnson's Audio EQ Cookbook, with slope 1.
+struct Shelf {
+    b: [f64; 3],
+    a: [f64; 2],
+    /// The last two inputs and outputs, latest first.
+    x: [f64; 2],
+    y: [f64; 2],
+}
+
+impl Shelf {
+    fn new() -> Self {
+        let a = 10f64.powf(SHELF_DB / 40.0);
+        let (sin, cos) = (TAU * SHELF_HZ / f64::from(RATE)).sin_cos();
+        let k = (2.0 * a).sqrt() * sin;
+        let a0 = (a + 1.0) - (a - 1.0) * cos + k;
+        Self {
+            b: [
+                a * ((a + 1.0) + (a - 1.0) * cos + k) / a0,
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos) / a0,
+                a * ((a + 1.0) + (a - 1.0) * cos - k) / a0,
+            ],
+            a: [
+                2.0 * ((a - 1.0) - (a + 1.0) * cos) / a0,
+                ((a + 1.0) - (a - 1.0) * cos - k) / a0,
+            ],
+            x: [0.0; 2],
+            y: [0.0; 2],
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1]
+            - self.a[0] * self.y[0]
+            - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
 }
 
 impl Mic {
@@ -79,6 +126,7 @@ impl Mic {
         self.stream = Some(Stream {
             decoder,
             fifo: None,
+            shelf: Shelf::new(),
             undecodable_frames: 0,
         });
         info!("AirPods mic streaming");
@@ -116,7 +164,10 @@ impl Mic {
             }
             let bytes: Vec<u8> = pcm
                 .iter()
-                .flat_map(|sample| sample.saturating_mul(GAIN).to_le_bytes())
+                // `as` saturates at the i16 range.
+                .flat_map(|&sample| {
+                    ((stream.shelf.process(f64::from(sample)) * GAIN) as i16).to_le_bytes()
+                })
                 .collect();
             // 960 bytes is under PIPE_BUF: each write is whole or fails, never splits a sample.
             match fifo.try_write(&bytes) {
@@ -126,5 +177,27 @@ impl Mic {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shelf's gain on a sine, in dB, once the filter has settled.
+    fn shelf_gain_db(hz: f64) -> f64 {
+        let mut shelf = Shelf::new();
+        let peak = (0..RATE)
+            .map(|n| shelf.process((TAU * hz * f64::from(n) / f64::from(RATE)).sin()))
+            .skip(RATE as usize / 2)
+            .fold(0.0, |peak: f64, y| peak.max(y.abs()));
+        20.0 * peak.log10()
+    }
+
+    #[test]
+    fn shelf_lifts_treble_by_11_db() {
+        assert!(shelf_gain_db(50.0).abs() < 0.2);
+        assert!((shelf_gain_db(500.0) - 5.5).abs() < 0.2);
+        assert!((shelf_gain_db(10_000.0) - 11.0).abs() < 0.2);
     }
 }
