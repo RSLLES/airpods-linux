@@ -42,5 +42,6 @@ At the time of writing, I've only tested it with my AirPods Pro 3 (firmware 9B47
 
 To check the daemon's logs, look at `journalctl --user -u airpods`.
 
-## Known issue
-If music is playing when an app stops recording from the mic, the music continues on one bud only. A pause of more than 5 s restores both.
+## Known issues
+- If music is playing when an app stops recording from the mic, the music continues on one bud only. A pause of more than 5 s restores both.
+- In Firefox-based browsers (tested with Zen), call audio processing mutes the mic for seconds at a time in about half of the calls, which makes calls impractical. Chromium-based browsers work fine.

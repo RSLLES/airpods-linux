@@ -172,3 +172,21 @@ isn't seen as a call (inferred from the code, not tested).
 - **Fix:** the daemon reconnects 2 s after the AirPods end the session while a bud is in an ear.
   - Tried twice: the AAP session was open again 4–5 s after each drop.
 - **Untested:** whether the drops happen without the Apple DeviceID.
+
+## Hi-res mic (2026-12-10)
+- **Protocol:** the daemon sends START (opcode 0x58) on its AAP channel. Within 0.3 s, the AirPods stream AAC-ELD frames, four per packet, until STOP.
+- **Format:** mono, 480-sample frames, coded with the 48 kHz tables but sent at 133.35 frames/s, so 64,000 samples/s. FDK decoded 1,336 frames without error.
+- **Quality, 10 s of reading each:**
+  - bandwidth up to about 12 kHz, against 8 kHz for the headset profile's mSBC;
+  - about 9 dB quieter (−40.2 vs −31.5 LUFS), so the daemon applies +12 dB: −25.3 LUFS, peaks at −6.8 dBFS.
+- **Integration:** PipeWire's pipe-tunnel module reads the decoded audio from a FIFO and exposes it as the source `airpods_mic`, with 128 ms of buffer. Music stays on A2DP meanwhile.
+- **Tested:**
+  - a 5 min Visio call in Zen: the mic started and stopped with the call. Taking each bud out and back in caused no drop and no PipeWire error;
+  - lid closed: the source left and came back with the AirPods, still the default input. With autoswitch off, the headset-profile input didn't come back;
+  - `kill -9` under systemd: no leftover `pw-cli`, and exactly one `airpods_mic` after the restart.
+- **Known issue:** if music plays when the stream stops, it continues on one bud only.
+  - A Bluetooth gap of a few seconds restores both: pausing 10 s did, with the A2DP transport idle for 5 s. An immediate suspend and resume did not.
+  - [LibrePods #888](https://github.com/librepods-org/librepods/pull/888) reports the same symptom; its short suspend works there, probably with AAC.
+  - Stopping while music is idle, the usual end of a call, is fine.
+- **Measured on** PipeWire 1.6.2 and WirePlumber 0.5.13, not the versions noted above. No AAC codec plugin is installed, so music used SBC.
+- **Untested:** an incoming iPhone call while recording, calls longer than 5 min, Discord.
