@@ -6,10 +6,13 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 bluer = { version = "0.17.4", default-features = false, features = ["l2cap"] }
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", version = "0.5.6", default-features = false, features = ["tract", "default-model"] }
 env_logger = "0.11.11"
 fdk-aac = "0.8.0"
 futures-util = "0.3.34"
 log = "0.4.35"
+ndarray = "0.15"
+rubato = "5.1.1"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["macros", "rt", "net", "process", "io-util", "time", "sync"] }
 zbus = { version = "6.3.0", default-features = false, features = ["tokio", "proxy"] }

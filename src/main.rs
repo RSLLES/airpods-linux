@@ -1,5 +1,6 @@
 mod aap;
 mod daemon;
+mod denoiser;
 mod desktop;
 mod mic;
 mod policy;

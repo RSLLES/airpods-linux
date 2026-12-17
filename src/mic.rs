@@ -8,20 +8,36 @@ use std::process::Stdio;
 use anyhow::Context;
 use fdk_aac::dec::{Decoder, Transport};
 use log::{info, warn};
+use rubato::audioadapter_buffers::direct::SequentialSlice;
+use rubato::{Fft, FixedSync, Resampler};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 
+use crate::denoiser::{self, Denoiser};
+
 /// The source's node name, by which WirePlumber remembers it as the default input.
 pub const NODE_NAME: &str = "airpods_mic";
-const RATE: u32 = 64_000;
+const RATE: u32 = denoiser::RATE;
+const AIRPODS_RATE: usize = 64_000;
 const FRAME_SAMPLES: usize = 480;
 /// The AirPods send this stream muffled: against the average speech spectrum (ANSI S3.5), it has too
-/// much bass for its presence, by about 11 dB. A high shelf of +11 dB above 500 Hz evens it out.
-const SHELF_HZ: f64 = 500.0;
-const SHELF_DB: f64 = 11.0;
-/// +9.5 dB, so that speech, which the shelf raises by about 3 dB, comes out 12 dB louder than sent:
-/// the AirPods send this stream about 9 dB quieter than their headset-profile mic.
-const GAIN: f64 = 3.0;
+/// much bass for its presence, by about 11 dB. This shelf lifts the treble halfway between evening
+/// that out and Apple's call processing, which keeps more bass.
+const SHELF_HZ: f64 = 620.0;
+const SHELF_DB: f64 = 7.0;
+/// The de-esser of Apple's call processing: above the threshold, the band of "s" sounds is lowered
+/// 7 dB for every 8 dB it rises, by up to 21 dB.
+const DEESSER_HZ: f64 = 5_400.0;
+const DEESSER_Q: f64 = 1.0;
+const DEESSER_RATIO: f64 = 8.0;
+const DEESSER_MAX_CUT_DB: f64 = 21.0;
+/// Apple's −36 dBFS, less the 7 dB by which Apple's chain is louder at this point.
+const DEESSER_THRESHOLD_DB: f64 = -43.0;
+const DEESSER_ATTACK: f64 = 1.0 / (0.005 * RATE as f64);
+const DEESSER_RELEASE: f64 = 1.0 / (0.05 * RATE as f64);
+/// +12 dB, so that speech comes out about 12 dB louder than sent: the AirPods send this stream about
+/// 9 dB quieter than their headset-profile mic.
+const GAIN: f64 = 4.0;
 /// The limiter's ceiling: a 1 dB margin for the peaks between samples that resampling can reveal,
 /// as EBU R 128's −1 dBTP.
 const CEILING_DB: f64 = -1.0;
@@ -47,13 +63,16 @@ struct Stream {
     decoder: Decoder,
     /// Opened at the first frame, by when the source's FIFO exists.
     fifo: Option<pipe::Sender>,
-    shelf: Shelf,
+    resampler: Fft<f32>,
+    denoiser: Denoiser,
+    shelf: Biquad,
+    deesser: Deesser,
     limiter: Limiter,
     undecodable_frames: usize,
 }
 
-/// The high shelf, as a biquad from Robert Bristow-Johnson's Audio EQ Cookbook, with slope 1.
-struct Shelf {
+/// A biquad filter from Robert Bristow-Johnson's Audio EQ Cookbook.
+struct Biquad {
     b: [f64; 3],
     a: [f64; 2],
     /// The last two inputs and outputs, latest first.
@@ -61,10 +80,11 @@ struct Shelf {
     y: [f64; 2],
 }
 
-impl Shelf {
-    fn new() -> Self {
-        let a = 10f64.powf(SHELF_DB / 40.0);
-        let (sin, cos) = (TAU * SHELF_HZ / f64::from(RATE)).sin_cos();
+impl Biquad {
+    /// A high shelf with slope 1.
+    fn high_shelf(hz: f64, db: f64) -> Self {
+        let a = 10f64.powf(db / 40.0);
+        let (sin, cos) = (TAU * hz / f64::from(RATE)).sin_cos();
         let k = (2.0 * a).sqrt() * sin;
         let a0 = (a + 1.0) - (a - 1.0) * cos + k;
         Self {
@@ -82,6 +102,19 @@ impl Shelf {
         }
     }
 
+    /// A band-pass with a peak gain of 0 dB.
+    fn band_pass(hz: f64, q: f64) -> Self {
+        let (sin, cos) = (TAU * hz / f64::from(RATE)).sin_cos();
+        let alpha = sin / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b: [alpha / a0, 0.0, -alpha / a0],
+            a: [-2.0 * cos / a0, (1.0 - alpha) / a0],
+            x: [0.0; 2],
+            y: [0.0; 2],
+        }
+    }
+
     fn process(&mut self, x: f64) -> f64 {
         let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1]
             - self.a[0] * self.y[0]
@@ -89,6 +122,34 @@ impl Shelf {
         self.x = [x, self.x[0]];
         self.y = [y, self.y[0]];
         y
+    }
+}
+
+/// Lowers the band of "s" sounds while it is loud.
+struct Deesser {
+    band: Biquad,
+    band_power: f64,
+    cut_db: f64,
+}
+
+impl Deesser {
+    fn new() -> Self {
+        Self {
+            band: Biquad::band_pass(DEESSER_HZ, DEESSER_Q),
+            band_power: 0.0,
+            cut_db: 0.0,
+        }
+    }
+
+    fn process(&mut self, sample: f64) -> f64 {
+        let band = self.band.process(sample);
+        self.band_power += DEESSER_ATTACK * (band * band - self.band_power);
+        let sine_amplitude = (2.0 * self.band_power).sqrt();
+        let level_db = 20.0 * (sine_amplitude / f64::from(i16::MAX)).log10();
+        let target_db = ((level_db - DEESSER_THRESHOLD_DB).max(0.0) * (1.0 - 1.0 / DEESSER_RATIO))
+            .min(DEESSER_MAX_CUT_DB);
+        self.cut_db = target_db.max(self.cut_db + DEESSER_RELEASE * (target_db - self.cut_db));
+        sample + (10f64.powf(-self.cut_db / 20.0) - 1.0) * band
     }
 }
 
@@ -190,7 +251,17 @@ impl Mic {
         self.stream = Some(Stream {
             decoder,
             fifo: None,
-            shelf: Shelf::new(),
+            resampler: Fft::new(
+                AIRPODS_RATE,
+                RATE as usize,
+                FRAME_SAMPLES,
+                1,
+                FixedSync::Both,
+            )
+            .expect("a frame resamples to a whole number of samples"),
+            denoiser: Denoiser::new(),
+            shelf: Biquad::high_shelf(SHELF_HZ, SHELF_DB),
+            deesser: Deesser::new(),
             limiter: Limiter::new(),
             undecodable_frames: 0,
         });
@@ -227,11 +298,20 @@ impl Mic {
                 stream.undecodable_frames += 1;
                 continue;
             }
-            let bytes: Vec<u8> = pcm
-                .iter()
+            let samples = pcm.map(f32::from);
+            let frame = SequentialSlice::new(&samples, 1, FRAME_SAMPLES).expect("a mono frame");
+            let resampled = stream
+                .resampler
+                .process(&frame, None)
+                .expect("the resampler takes a frame at a time");
+            let bytes: Vec<u8> = stream
+                .denoiser
+                .denoise(&resampled.take_data())
+                .into_iter()
                 // `as` saturates at the i16 range.
-                .flat_map(|&sample| {
-                    let amplified = stream.shelf.process(f64::from(sample)) * GAIN;
+                .flat_map(|sample| {
+                    let shelved = stream.shelf.process(f64::from(sample));
+                    let amplified = stream.deesser.process(shelved) * GAIN;
                     (stream.limiter.process(amplified) as i16).to_le_bytes()
                 })
                 .collect();
@@ -252,7 +332,7 @@ mod tests {
 
     /// The shelf's gain on a sine, in dB, once the filter has settled.
     fn shelf_gain_db(hz: f64) -> f64 {
-        let mut shelf = Shelf::new();
+        let mut shelf = Biquad::high_shelf(SHELF_HZ, SHELF_DB);
         let peak = (0..RATE)
             .map(|n| shelf.process((TAU * hz * f64::from(n) / f64::from(RATE)).sin()))
             .skip(RATE as usize / 2)
@@ -261,16 +341,16 @@ mod tests {
     }
 
     #[test]
-    fn shelf_lifts_treble_by_11_db() {
+    fn shelf_lifts_treble_by_7_db() {
         assert!(shelf_gain_db(50.0).abs() < 0.2);
-        assert!((shelf_gain_db(500.0) - 5.5).abs() < 0.2);
-        assert!((shelf_gain_db(10_000.0) - 11.0).abs() < 0.2);
+        assert!((shelf_gain_db(620.0) - 3.5).abs() < 0.2);
+        assert!((shelf_gain_db(10_000.0) - 7.0).abs() < 0.2);
     }
 
-    fn sine_1khz(dbfs: f64, seconds: f64) -> impl Iterator<Item = f64> {
+    fn sine(hz: f64, dbfs: f64, seconds: f64) -> impl Iterator<Item = f64> {
         let amplitude = f64::from(i16::MAX) * 10f64.powf(dbfs / 20.0);
         let samples = (seconds * f64::from(RATE)) as u32;
-        (0..samples).map(move |n| amplitude * (TAU * 1000.0 * f64::from(n) / f64::from(RATE)).sin())
+        (0..samples).map(move |n| amplitude * (TAU * hz * f64::from(n) / f64::from(RATE)).sin())
     }
 
     fn peak_dbfs(samples: &[f64]) -> f64 {
@@ -278,11 +358,28 @@ mod tests {
         20.0 * (peak / f64::from(i16::MAX)).log10()
     }
 
+    /// How far the de-esser lowers a sine, in dB, once it has settled.
+    fn deesser_cut_db(hz: f64, dbfs: f64) -> f64 {
+        let mut deesser = Deesser::new();
+        let output: Vec<f64> = sine(hz, dbfs, 1.0)
+            .map(|sample| deesser.process(sample))
+            .collect();
+        dbfs - peak_dbfs(&output[output.len() / 2..])
+    }
+
+    #[test]
+    fn deesser_lowers_only_a_loud_band() {
+        assert!(deesser_cut_db(DEESSER_HZ, DEESSER_THRESHOLD_DB - 6.0).abs() < 0.1);
+        assert!((deesser_cut_db(DEESSER_HZ, DEESSER_THRESHOLD_DB + 16.0) - 14.0).abs() < 0.1);
+        assert!((deesser_cut_db(DEESSER_HZ, -3.0) - DEESSER_MAX_CUT_DB).abs() < 0.1);
+        assert!(deesser_cut_db(200.0, -20.0).abs() < 0.1);
+    }
+
     #[test]
     fn limiter_holds_a_burst_under_the_ceiling_then_recovers() {
         let mut limiter = Limiter::new();
-        let output: Vec<f64> = sine_1khz(12.0, 0.1)
-            .chain(sine_1khz(-6.0, 0.5))
+        let output: Vec<f64> = sine(1000.0, 12.0, 0.1)
+            .chain(sine(1000.0, -6.0, 0.5))
             .map(|sample| limiter.process(sample))
             .collect();
         assert!(peak_dbfs(&output) < CEILING_DB + 0.01);
@@ -307,7 +404,7 @@ mod tests {
     #[test]
     fn limiter_only_delays_sound_under_the_ceiling() {
         let mut limiter = Limiter::new();
-        let input: Vec<f64> = sine_1khz(-2.0, 0.1).collect();
+        let input: Vec<f64> = sine(1000.0, -2.0, 0.1).collect();
         let output: Vec<f64> = input
             .iter()
             .map(|&sample| limiter.process(sample))
