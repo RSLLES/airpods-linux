@@ -34,7 +34,7 @@ pub trait Player {
 #[derive(Debug)]
 pub struct Activity {
     pub category: Category,
-    pub airpods_mic_recorded: bool,
+    pub airpods_mic_recorded: mic::Recorded,
 }
 
 /// Sends the desktop's activity, then again after every event; returns only on failure.
@@ -146,8 +146,8 @@ async fn playing_players(bus: &Connection) -> anyhow::Result<Vec<PlayerProxy<'st
     Ok(playing)
 }
 
-/// From capture streams: a call or idle, and whether one records the AirPods mic.
-async fn read_capture() -> anyhow::Result<(Category, bool)> {
+/// From capture streams: a call or idle, and which AirPods mic sources they record.
+async fn read_capture() -> anyhow::Result<(Category, mic::Recorded)> {
     Ok(classify_capture(
         &pactl_list("source-outputs").await?,
         &pactl_list("sources").await?,
@@ -169,7 +169,7 @@ async fn pactl_list(kind: &str) -> anyhow::Result<Vec<Value>> {
 }
 
 /// Any mic capture counts as a call: browsers don't tag WebRTC capture with `media.role`.
-fn classify_capture(source_outputs: &[Value], sources: &[Value]) -> (Category, bool) {
+fn classify_capture(source_outputs: &[Value], sources: &[Value]) -> (Category, mic::Recorded) {
     let source_name = |index: &Value| {
         sources
             .iter()
@@ -188,9 +188,15 @@ fn classify_capture(source_outputs: &[Value], sources: &[Value]) -> (Category, b
         .filter(|output| records_a_mic(output))
         .collect();
     let category = if recordings.is_empty() { IDLE } else { CALL };
-    let airpods_mic_recorded = recordings
-        .iter()
-        .any(|output| source_name(&output["source"]) == Some(mic::NODE_NAME));
+    let recorded = |node_name| {
+        recordings
+            .iter()
+            .any(|output| source_name(&output["source"]) == Some(node_name))
+    };
+    let airpods_mic_recorded = mic::Recorded {
+        denoised: recorded(mic::DENOISED_NODE_NAME),
+        raw: recorded(mic::RAW_NODE_NAME),
+    };
     (category, airpods_mic_recorded)
 }
 
@@ -205,6 +211,7 @@ mod tests {
             json!({"index": 53, "name": "alsa_output.pci-0000_05_00.6.HiFi__Speaker__sink.monitor"}),
             json!({"index": 54, "name": "alsa_input.pci-0000_05_00.6.HiFi__Mic1__source"}),
             json!({"index": 55, "name": "airpods_mic"}),
+            json!({"index": 56, "name": "airpods_mic_raw"}),
         ]
     }
 
@@ -219,13 +226,29 @@ mod tests {
             54,
             json!({"application.name": "Zen", "media.name": "Visio - call"}),
         )];
-        assert_eq!(classify_capture(&outputs, &sources()), (CALL, false));
+        assert_eq!(
+            classify_capture(&outputs, &sources()),
+            (CALL, mic::Recorded::default())
+        );
     }
 
     #[test]
     fn airpods_mic_capture_is_a_call_on_the_airpods_mic() {
-        let outputs = [capture(55, json!({"application.name": "Discord"}))];
-        assert_eq!(classify_capture(&outputs, &sources()), (CALL, true));
+        let denoised = [capture(55, json!({"application.name": "Discord"}))];
+        let denoised_recorded = mic::Recorded {
+            denoised: true,
+            raw: false,
+        };
+        assert_eq!(
+            classify_capture(&denoised, &sources()),
+            (CALL, denoised_recorded)
+        );
+        let raw = [capture(56, json!({"application.name": "Discord"}))];
+        let raw_recorded = mic::Recorded {
+            denoised: false,
+            raw: true,
+        };
+        assert_eq!(classify_capture(&raw, &sources()), (CALL, raw_recorded));
     }
 
     #[test]
@@ -236,11 +259,17 @@ mod tests {
             capture(54, json!({"stream.capture.sink": "true"})),
             capture(55, json!({"stream.monitor": "true"})),
         ];
-        assert_eq!(classify_capture(&outputs, &sources()), (IDLE, false));
+        assert_eq!(
+            classify_capture(&outputs, &sources()),
+            (IDLE, mic::Recorded::default())
+        );
     }
 
     #[test]
     fn no_capture_is_idle() {
-        assert_eq!(classify_capture(&[], &sources()), (IDLE, false));
+        assert_eq!(
+            classify_capture(&[], &sources()),
+            (IDLE, mic::Recorded::default())
+        );
     }
 }

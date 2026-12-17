@@ -16,7 +16,7 @@ use zbus::{Connection, OwnedObjectPath, fdo, proxy};
 
 use crate::aap::{self, Message};
 use crate::desktop;
-use crate::mic::Mic;
+use crate::mic::{self, Mic};
 use crate::policy::{self, Action};
 
 const AAP_UUID: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
@@ -279,17 +279,15 @@ impl Session {
 }
 
 /// Makes the AirPods stream their mic exactly while an app records from it.
-async fn follow_recording(session: &mut Session, recorded: bool) -> io::Result<()> {
-    if recorded == session.mic.streaming() {
-        return Ok(());
-    }
-    if recorded {
-        session.mic.start();
-        session.socket.send(&aap::MIC_START).await?;
-    } else {
-        session.socket.send(&aap::MIC_STOP).await?;
-        session.mic.stop();
-    }
+async fn follow_recording(session: &mut Session, recorded: mic::Recorded) -> io::Result<()> {
+    let was_streaming = session.mic.streaming();
+    session.mic.follow(recorded);
+    let command: &[u8] = match (was_streaming, session.mic.streaming()) {
+        (false, true) => &aap::MIC_START,
+        (true, false) => &aap::MIC_STOP,
+        _ => return Ok(()),
+    };
+    session.socket.send(command).await?;
     Ok(())
 }
 

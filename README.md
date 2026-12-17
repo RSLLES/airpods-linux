@@ -3,9 +3,9 @@
 A minimalist daemon (vibe-coded with Claude) that makes AirPods Pro 3 behave on Linux roughly as on macOS.
 
 It includes:
-- pause/play when one bud is removed,
-- interaction with another device, like with an iPhone,
-- and high-quality mic stream (with noise reduction by [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet), a minimal equalizer curve, a de-esser and a peak limiter).
+- pause/play when one bud is put/removed,
+- interaction with another device (like an iPhone),
+- and a high-quality mic stream, which includes noise reduction by [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet), an equalizer, a de-esser and a peak limiter. 
 
 Everything else (music, battery, and stem presses) is handled by well-established libraries (PipeWire, WirePlumber and BlueZ).
 
@@ -39,6 +39,7 @@ At the time of writing, I've only tested it with my AirPods Pro 3 (firmware 9B47
    wpctl settings --save bluetooth.autoswitch-to-headset-profile false
    pactl set-default-source airpods_mic
    ```
+   Apps can also record `airpods_mic_raw`, the same mic without noise reduction.
 
 To check the daemon's logs, look at `journalctl --user -u airpods`.
 
